@@ -1,0 +1,342 @@
+#include "dart.hpp"
+#include <cmath>
+#include <vector>
+
+using namespace dart;
+
+// V3.0: delayed-observation tracking + multi-model opponent prediction
+//       + rolling movement evaluation + approximate boomerang threat simulation.
+struct Bot {
+    static constexpr int H = 10;
+    static constexpr int MODELS = 3;
+
+    struct Track {
+        bool seen = false;
+        i64 x = 0, y = 0;
+        i64 vx = 0, vy = 0;
+        i64 pred_x[MODELS] = {};
+        i64 pred_y[MODELS] = {};
+        double w[MODELS] = {0.50, 0.25, 0.25};
+        i64 last_t = -1;
+    } tr[MAXP];
+
+    struct Point { i64 x, y; };
+    struct Threat { i64 x[H+1], y[H+1]; bool valid[H+1]; };
+
+    static i64 dist(i64 x, i64 y) { return ilen(x,y); }
+
+    static i64 sin_fixed(i64 a) {
+        a = norm_angle(a);
+        const TrigTable& t = trig_table();
+        if (a <= 9000) return t.s[a];
+        if (a <= 18000) return t.s[18000-a];
+        if (a <= 27000) return -i64(t.s[a-18000]);
+        return -i64(t.s[36000-a]);
+    }
+
+    static Point unit(i64 x, i64 y) {
+        Point p{0,0};
+        scale_to(x,y,UNIT,p.x,p.y);
+        return p;
+    }
+
+    static i64 clamp_speed(i64 x, i64 y, i64 cap, i64& ox, i64& oy) {
+        ox=x; oy=y;
+        cap_len(ox,oy,cap);
+        return ilen(ox,oy);
+    }
+
+    Point model_position(const Player& p, int k, i64 lead, const Player& me) const {
+        const Track& q = tr[k];
+        const i64 cx = p.x + p.vx * lead;
+        const i64 cy = p.y + p.vy * lead;
+        const i64 stopx = p.x + rdiv(p.vx * lead * (lead+1), 2 * imax(1, lead+1));
+        const i64 stopy = p.y + rdiv(p.vy * lead * (lead+1), 2 * imax(1, lead+1));
+        const i64 tx = me.x - p.x, ty = me.y - p.y;
+        Point toward = unit(tx,ty);
+        const i64 run = info().cfg.run_v;
+        const i64 ax = p.x + toward.x * run * lead / UNIT;
+        const i64 ay = p.y + toward.y * run * lead / UNIT;
+        const double a=q.w[0], b=q.w[1], c=q.w[2];
+        return {i64(a*cx+b*stopx+c*ax), i64(a*cy+b*stopy+c*ay)};
+    }
+
+    void update_tracks(const Obs& o) {
+        const Player& me=o.me();
+        for(int k=0;k<o.n;++k) {
+            if(k==o.seat || is_mate(info(),k) || !o.p[k].alive || !o.p[k].vis) continue;
+            Track& q=tr[k];
+            const Player& p=o.p[k];
+            if(q.seen && q.last_t+1==o.t) {
+                const i64 dx=p.x-q.x, dy=p.y-q.y;
+                const i64 e0=dist(dx-q.vx,dy-q.vy);
+                const i64 e1=dist(dx,dy); // braking / stopping model
+                Point to=unit(me.x-q.x,me.y-q.y);
+                const i64 e2=dist(dx-to.x*info().cfg.run_v/UNIT,
+                                  dy-to.y*info().cfg.run_v/UNIT);
+                const double err[3]={double(e0),double(e1),double(e2)};
+                double sum=0;
+                for(int j=0;j<3;++j) {
+                    q.w[j] *= std::exp(-err[j]/950.0);
+                    sum += q.w[j];
+                }
+                if(sum<1e-12) { q.w[0]=0.5; q.w[1]=q.w[2]=0.25; }
+                else for(int j=0;j<3;++j) q.w[j]/=sum;
+                q.vx=dx; q.vy=dy;
+            } else {
+                q.vx=p.vx; q.vy=p.vy;
+            }
+            q.x=p.x; q.y=p.y; q.seen=true; q.last_t=o.t;
+        }
+    }
+
+    Point predict(const Obs& o, int k, i64 lead) const {
+        const Player& p=o.p[k];
+        if(!p.vis || !tr[k].seen) return {p.x+p.vx*lead,p.y+p.vy*lead};
+        return model_position(p,k,lead,o.me());
+    }
+
+    // Predict an opponent's currently observed boomerang. The initial DELAY
+    // catch-up is deliberately conservative; all later segments use phase data.
+    void build_threat(const Obs& o, int k, Threat& out) const {
+        for(int i=0;i<=H;++i) out.valid[i]=false;
+        const Dart& src=o.d[k];
+        if(!dart_flying(src.st)) return;
+
+        Dart d=src;
+        i64 owner_x=o.p[k].x, owner_y=o.p[k].y;
+        const i64 delay=info().cfg.delay;
+
+        // Bring the delayed owner estimate forward with its observed velocity.
+        owner_x += o.p[k].vx*delay;
+        owner_y += o.p[k].vy*delay;
+        i64 x=d.x, y=d.y;
+        if(d.st==D_OUT) {
+            Point dir=unit(d.vx,d.vy);
+            for(i64 z=0;z<delay && d.st==D_OUT;++z) {
+                i64 step=dart_step_len(info().cfg,d);
+                if(step>d.left) step=d.left;
+                i64 nx=x+dir.x*step/UNIT, ny=y+dir.y*step/UNIT;
+                if(wall_between(info().M(),x,y,nx,ny)) { d.st=D_GROUND; break; }
+                x=nx; y=ny; d.left-=step; ++d.age;
+                if(d.left<=0) { d.st=D_BACK; d.age=0; }
+            }
+        } else {
+            // For an already-returning dart, advance toward the owner's
+            // extrapolated position. This is an approximation only during catch-up.
+            for(i64 z=0;z<delay && dart_flying(d.st);++z) {
+                i64 step=dart_step_len(info().cfg,d);
+                if(step>0) {
+                    Point dir=unit(owner_x-x,owner_y-y);
+                    x+=dir.x*step/UNIT; y+=dir.y*step/UNIT;
+                }
+                ++d.age;
+            }
+        }
+
+        for(int t=0;t<=H;++t) {
+            out.x[t]=x; out.y[t]=y; out.valid[t]=true;
+            if(t==H) break;
+            if(d.st==D_OUT) {
+                i64 step=dart_step_len(info().cfg,d);
+                if(step>d.left) step=d.left;
+                Point dir=unit(d.vx,d.vy);
+                i64 nx=x+dir.x*step/UNIT, ny=y+dir.y*step/UNIT;
+                if(wall_between(info().M(),x,y,nx,ny)) { d.st=D_GROUND; continue; }
+                x=nx; y=ny; d.left-=step; ++d.age;
+                if(d.left<=0) { d.st=D_BACK; d.age=0; }
+            } else if(d.st==D_BACK || d.st==D_CALL) {
+                if(d.st==D_BACK && d.age<info().cfg.dart_hang) { ++d.age; continue; }
+                Point owner=predict(o,k,delay+t+1);
+                Point dir=unit(owner.x-x,owner.y-y);
+                i64 step=dart_step_len(info().cfg,d);
+                x+=dir.x*step/UNIT; y+=dir.y*step/UNIT; ++d.age;
+                if(dist(owner.x-x,owner.y-y)<=info().cfg.catch_r) break;
+            } else break;
+        }
+    }
+
+    double movement_value(const Obs& o, i64 mx, i64 my,
+                          const Threat threats[MAXP]) const {
+        const GameInfo& gi=info();
+        const Config& cf=gi.cfg;
+        const Player& me=o.me();
+        i64 x=me.x,y=me.y,vx=me.vx,vy=me.vy;
+        Point desired=unit(mx,my);
+        double value=0;
+
+        for(int t=1;t<=H;++t) {
+            i64 tx=desired.x*cf.run_v/UNIT, ty=desired.y*cf.run_v/UNIT;
+            i64 dvx=tx-vx,dvy=ty-vy;
+            cap_len(dvx,dvy,cf.acc);
+            vx+=dvx; vy+=dvy;
+            move_body(gi.M(),cf.body_r,x,y,vx,vy);
+
+            if(!standable(gi,x,y,o.t+t)) value-=2600.0;
+            const int cx=cell_index(x), cy=cell_index(y);
+            const i64 fall=cell_fall_step(gi,cx,cy);
+            if(fall>=o.t+t && fall<=o.t+t+3)
+                value-=160.0/(1.0+double(fall-(o.t+t)));
+
+            for(int k=0;k<o.n;++k) {
+                if(k==o.seat || is_mate(gi,k) || !o.p[k].alive) continue;
+                const Point ep=predict(o,k,cf.delay+t);
+                const i64 dd=dist(ep.x-x,ep.y-y);
+                if(dd<2200) value-=double(2200-dd)*0.012;
+                else if(dd<5000) value+=0.15;
+            }
+            for(int k=0;k<o.n;++k) if(k!=o.seat && threats[k].valid[t]) {
+                const i64 dd=dist(threats[k].x[t]-x,threats[k].y[t]-y);
+                const i64 safe=cf.body_r+cf.dart_r+180;
+                if(dd<safe) value-=900.0+double(safe-dd)*0.8;
+                else if(dd<safe+900) value-=double(safe+900-dd)*0.12;
+            }
+            // Prefer room to maneuver, but do not blindly camp the center.
+            const i64 edge=imin(imin(x,gi.M().width()-x),imin(y,gi.M().height()-y));
+            if(edge<900) value-=double(900-edge)*0.08;
+            value-=0.025*dist(vx,vy);
+        }
+        return value;
+    }
+
+    Action decide(const Obs& o) {
+        const GameInfo& gi=info();
+        const Config& cf=gi.cfg;
+        const Player& me=o.me();
+        const Dart& md=o.my_dart();
+        Action best;
+        if(!me.alive) return best;
+
+        update_tracks(o);
+
+        Threat threats[MAXP];
+        for(int k=0;k<o.n;++k) build_threat(o,k,threats[k]);
+
+        // Candidate movement directions: stationary, compass, enemy-relative,
+        // ground-dart recovery, and safe-zone direction.
+        std::vector<Point> dirs;
+        dirs.push_back({0,0});
+        for(int i=0;i<16;++i) {
+            const i64 a=i*2250;
+            const i64 sx=rdiv(sin_fixed(a)*UNIT,1000000);
+            const i64 sy=rdiv(sin_fixed(a+9000)*UNIT,1000000);
+            dirs.push_back({sx,sy});
+        }
+        int target=-1;
+        i64 nearest=0;
+        for(int k=0;k<o.n;++k) {
+            if(k==o.seat || is_mate(gi,k) || !o.p[k].alive || !o.p[k].vis) continue;
+            Point ep=predict(o,k,cf.delay+2);
+            i64 d=dist(ep.x-me.x,ep.y-me.y);
+            if(target<0 || d<nearest) { target=k; nearest=d; }
+        }
+        if(target>=0) {
+            Point ep=predict(o,target,cf.delay+2);
+            dirs.push_back(unit(ep.x-me.x,ep.y-me.y));
+            dirs.push_back(unit(me.y-ep.y,ep.x-me.x));
+            dirs.push_back(unit(ep.y-me.y,me.x-ep.x));
+        }
+        if(md.st==D_GROUND) dirs.push_back(unit(md.x-me.x,md.y-me.y));
+        dirs.push_back(unit(gi.M().width()/2-me.x,gi.M().height()/2-me.y));
+
+        double best_value=-1e100;
+        Point chosen{0,0};
+        for(const Point& d:dirs) {
+            double v=movement_value(o,d.x,d.y,threats);
+            if(v>best_value) { best_value=v; chosen=d; }
+        }
+        best.mx=chosen.x; best.my=chosen.y;
+
+        // A grounded dart is a strategic resource, not an unconditional command:
+        // recover only when the route is not immediately dangerous.
+        if(md.st==D_GROUND && me.st==S_FREE) {
+            double recover=movement_value(o,md.x-me.x,md.y-me.y,threats);
+            if(recover>best_value-80.0) {
+                i64 wx,wy;
+                if(path_next(gi,me.x,me.y,md.x,md.y,o.t,wx,wy)) {
+                    best.mx=wx-me.x; best.my=wy-me.y;
+                }
+                return best;
+            }
+            if(cf.recall && me.st==S_FREE && dist(md.x-me.x,md.y-me.y)>2500) {
+                best.mx=best.my=0;
+                best.act=A_RECALL;
+                return best;
+            }
+        }
+
+        // Throw aim: compare several opponent motion hypotheses at the
+        // estimated release + flight time, rather than a fixed 9-step lead.
+        if(me.st==S_FREE && md.st==D_HAND && target>=0 &&
+           nearest<cf.range) {
+            // Estimate the actual release point: throwing restricts movement
+            // during its wind-up, so aiming from the current position is biased.
+            i64 rx=me.x, ry=me.y, rvx=me.vx, rvy=me.vy;
+            Point move_dir=unit(best.mx,best.my);
+            for(i64 z=0;z<cf.throw_pre;++z) {
+                i64 tx=move_dir.x*cf.run_v*cf.throw_move/(UNIT*100);
+                i64 ty=move_dir.y*cf.run_v*cf.throw_move/(UNIT*100);
+                i64 ax=tx-rvx, ay=ty-rvy;
+                cap_len(ax,ay,cf.acc);
+                rvx+=ax; rvy+=ay;
+                move_body(gi.M(),cf.body_r,rx,ry,rvx,rvy);
+            }
+            Point release_target=predict(o,target,cf.delay+cf.throw_pre);
+            const i64 shot_dist=dist(release_target.x-rx,release_target.y-ry);
+            if(shot_dist<cf.range && !wall_between(gi.M(),rx,ry,
+                                                   release_target.x,release_target.y)) {
+                const i64 flight=iclamp(rdiv(shot_dist,imax(1,(cf.dart_v+cf.dart_vmin)/2)),2,16);
+                const i64 lead=cf.delay+cf.throw_pre+flight;
+                Point ep=predict(o,target,lead);
+                i64 aimx=ep.x-rx, aimy=ep.y-ry;
+                bool useful=false;
+                const i64 tol=cf.body_r+cf.dart_r+260;
+                for(int m=0;m<3;++m) {
+                    i64 px=o.p[target].x,py=o.p[target].y;
+                    if(m==0) { px+=o.p[target].vx*lead; py+=o.p[target].vy*lead; }
+                    else if(m==1) { px+=o.p[target].vx*lead/2; py+=o.p[target].vy*lead/2; }
+                    else {
+                        Point toward=unit(me.x-px,me.y-py);
+                        px+=toward.x*cf.run_v*lead/UNIT;
+                        py+=toward.y*cf.run_v*lead/UNIT;
+                    }
+                    if(dist(px-ep.x,py-ep.y)<tol*2) useful=true;
+                }
+                if(useful) {
+                    best.act=A_THROW;
+                    best.ax=aimx; best.ay=aimy;
+                    return best;
+                }
+            }
+        }
+
+        // Close-range melee is evaluated after movement and prediction.
+        if(me.st==S_FREE && target>=0 && md.st==D_HAND) {
+            Point ep=predict(o,target,cf.delay+cf.slash_pre);
+            if(dist(ep.x-me.x,ep.y-me.y)<cf.slash_reach-100 &&
+               !wall_between(gi.M(),me.x,me.y,ep.x,ep.y)) {
+                best.act=A_MELEE;
+                best.ax=ep.x-me.x; best.ay=ep.y-me.y;
+                return best;
+            }
+        }
+        if(me.st==S_FREE && target>=0 && md.st!=D_HAND) {
+            Point ep=predict(o,target,cf.delay+cf.kick_pre);
+            if(dist(ep.x-me.x,ep.y-me.y)<cf.kick_reach-100 &&
+               !wall_between(gi.M(),me.x,me.y,ep.x,ep.y)) {
+                best.act=A_MELEE;
+                best.ax=ep.x-me.x; best.ay=ep.y-me.y;
+                return best;
+            }
+        }
+
+        // Dash is reserved for urgent threats or a clear escape from collapsing ground.
+        if(me.st==S_FREE && me.cd==0 && best_value<-250.0) {
+            best.act=A_DASH;
+            best.ax=chosen.x; best.ay=chosen.y;
+        }
+        return best;
+    }
+};
+
+DART_MAIN(Bot)
