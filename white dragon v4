@@ -1,0 +1,436 @@
+#include "dart.hpp"
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <vector>
+
+using namespace dart;
+
+// White Dragon V4.0
+// Rebuilt from the user's V3 baseline, borrowing Astra 6.2's core ideas:
+// delayed-state alignment, adaptive multi-hypothesis tracking, relative
+// boomerang interception, and short-horizon action evaluation.
+// This is an independent implementation, not a copy of Astra.
+
+struct Bot {
+    static constexpr int H = 13;
+    static constexpr int MODES = 7;
+
+    struct Vec {
+        i64 x = 0, y = 0;
+    };
+    struct Track {
+        bool valid = false;
+        i64 x = 0, y = 0, vx = 0, vy = 0;
+        i64 last_t = -1;
+        double w[MODES] = {0.28,0.14,0.14,0.12,0.12,0.10,0.10};
+        i64 hist_x[8] = {}, hist_y[8] = {};
+        int hist_n = 0;
+    };
+    struct Path {
+        i64 x[H+1] = {}, y[H+1] = {};
+        i64 vx[H+1] = {}, vy[H+1] = {};
+        bool valid[H+1] = {};
+    };
+    struct DartPath {
+        i64 x[H+1] = {}, y[H+1] = {};
+        bool valid[H+1] = {};
+        int owner = -1;
+    };
+
+    Track tracks[MAXP];
+
+    static i64 length(i64 x, i64 y) { return ilen(x,y); }
+    static Vec unit(i64 x, i64 y) {
+        Vec r;
+        scale_to(x,y,UNIT,r.x,r.y);
+        return r;
+    }
+    static i64 clamp_abs(i64 v, i64 lim) {
+        return iclamp(v,-lim,lim);
+    }
+    static i64 dot(Vec a, Vec b) { return a.x*b.x+a.y*b.y; }
+
+    Vec mode_position(const Player& p, int k, int mode, i64 lead,
+                      const Player& me) const {
+        const Track& tr = tracks[k];
+        const i64 run = info().cfg.run_v;
+        const Vec toward = unit(me.x-p.x,me.y-p.y);
+        const Vec away = unit(p.x-me.x,p.y-me.y);
+        const Vec side = unit(-(me.y-p.y),me.x-p.x);
+        i64 base_vx=tr.valid?tr.vx:p.vx, base_vy=tr.valid?tr.vy:p.vy;
+        i64 x=p.x, y=p.y, vx=base_vx, vy=base_vy;
+
+        switch(mode) {
+        case 0: // keep current velocity
+            x += base_vx*lead; y += base_vy*lead; break;
+        case 1: // brake at the engine acceleration limit
+            for(i64 t=0;t<lead;++t) {
+                i64 speed=length(vx,vy);
+                cap_len(vx,vy,imax(0,speed-info().cfg.acc));
+                x+=vx; y+=vy;
+            } break;
+        case 2: // run toward us
+            x += toward.x*run*lead/UNIT;
+            y += toward.y*run*lead/UNIT; break;
+        case 3: // flee from us
+            x += away.x*run*lead/UNIT;
+            y += away.y*run*lead/UNIT; break;
+        case 4: // strafe left
+            x += side.x*run*lead/UNIT;
+            y += side.y*run*lead/UNIT; break;
+        case 5: // strafe right
+            x -= side.x*run*lead/UNIT;
+            y -= side.y*run*lead/UNIT; break;
+        default: { // smooth turn toward us, retaining some momentum
+            Vec desired=unit(toward.x*7*run+vx*3,toward.y*7*run+vy*3);
+            x += desired.x*run*lead/UNIT;
+            y += desired.y*run*lead/UNIT;
+        } break;
+        }
+        (void)tr;
+        return {x,y};
+    }
+
+    void update_tracks(const Obs& o) {
+        const Player& me=o.me();
+        for(int k=0;k<o.n;++k) {
+            if(k==o.seat || is_mate(info(),k) || !o.p[k].alive || !o.p[k].vis)
+                continue;
+            Track& q=tracks[k];
+            const Player& p=o.p[k];
+            if(q.valid && q.last_t+1==o.t) {
+                i64 dx=p.x-q.x, dy=p.y-q.y;
+                Vec toward=unit(me.x-q.x,me.y-q.y);
+                Vec away=unit(q.x-me.x,q.y-me.y);
+                Vec side=unit(-(me.y-q.y),me.x-q.x);
+                const i64 run=info().cfg.run_v;
+                i64 predx[MODES]={q.x+q.vx,q.x+q.vx/2,q.x+toward.x*run/UNIT,
+                    q.x+away.x*run/UNIT,q.x+side.x*run/UNIT,
+                    q.x-side.x*run/UNIT,q.x+(q.vx*3+toward.x*run*7/UNIT)/10};
+                i64 predy[MODES]={q.y+q.vy,q.y+q.vy/2,q.y+toward.y*run/UNIT,
+                    q.y+away.y*run/UNIT,q.y+side.y*run/UNIT,
+                    q.y-side.y*run/UNIT,q.y+(q.vy*3+toward.y*run*7/UNIT)/10};
+                double sum=0;
+                for(int m=0;m<MODES;++m) {
+                    double err=double(length(dx-(predx[m]-q.x),dy-(predy[m]-q.y)));
+                    q.w[m]*=std::exp(-err/720.0);
+                    sum+=q.w[m];
+                }
+                if(sum<1e-15) {
+                    const double init[MODES]={.28,.14,.14,.12,.12,.10,.10};
+                    for(int m=0;m<MODES;++m) q.w[m]=init[m];
+                } else for(double& w:q.w) w/=sum;
+                q.vx=dx; q.vy=dy;
+            } else {
+                q.vx=p.vx; q.vy=p.vy;
+            }
+            q.x=p.x; q.y=p.y; q.last_t=o.t; q.valid=true;
+            if(q.hist_n<8) ++q.hist_n;
+            for(int j=q.hist_n-1;j>0;--j) {
+                q.hist_x[j]=q.hist_x[j-1]; q.hist_y[j]=q.hist_y[j-1];
+            }
+            q.hist_x[0]=p.x; q.hist_y[0]=p.y;
+        }
+    }
+
+    Vec predict(const Obs& o,int k,i64 lead) const {
+        const Player& p=o.p[k];
+        if(!p.vis || !tracks[k].valid)
+            return {p.x+p.vx*lead,p.y+p.vy*lead};
+        Vec out{0,0};
+        double sum=0;
+        for(int m=0;m<MODES;++m) {
+            Vec z=mode_position(p,k,m,lead,o.me());
+            out.x+=i64(tracks[k].w[m]*z.x);
+            out.y+=i64(tracks[k].w[m]*z.y);
+            sum+=tracks[k].w[m];
+        }
+        if(sum<=0) return {p.x+p.vx*lead,p.y+p.vy*lead};
+        return {i64(out.x/sum),i64(out.y/sum)};
+    }
+
+    void build_dart_path(const Obs& o,int k,DartPath& out) const {
+        out.owner=k;
+        for(int t=0;t<=H;++t) out.valid[t]=false;
+        const Dart& src=o.d[k];
+        if(!dart_flying(src.st)) return;
+
+        Dart d=src;
+        i64 x=d.x,y=d.y;
+        const i64 delay=info().cfg.delay;
+        i64 owner_x=o.p[k].x+o.p[k].vx*delay;
+        i64 owner_y=o.p[k].y+o.p[k].vy*delay;
+
+        // Catch up the stale dart observation to the present.
+        for(i64 z=0;z<delay && dart_flying(d.st);++z) {
+            i64 step=dart_step_len(info().cfg,d);
+            if(d.st==D_OUT) {
+                if(step>d.left) step=d.left;
+                Vec dir=unit(d.vx,d.vy);
+                i64 nx=x+dir.x*step/UNIT, ny=y+dir.y*step/UNIT;
+                if(wall_between(info().M(),x,y,nx,ny)) { d.st=D_GROUND; break; }
+                x=nx; y=ny; d.left-=step; ++d.age;
+                if(d.left<=0) { d.st=D_BACK; d.age=0; }
+            } else {
+                if(d.st==D_BACK && d.age<info().cfg.dart_hang) { ++d.age; continue; }
+                Vec dir=unit(owner_x-x,owner_y-y);
+                x+=dir.x*step/UNIT; y+=dir.y*step/UNIT; ++d.age;
+            }
+        }
+
+        for(int t=0;t<=H;++t) {
+            out.x[t]=x; out.y[t]=y; out.valid[t]=true;
+            if(t==H) break;
+            i64 step=dart_step_len(info().cfg,d);
+            if(d.st==D_OUT) {
+                if(step>d.left) step=d.left;
+                Vec dir=unit(d.vx,d.vy);
+                i64 nx=x+dir.x*step/UNIT, ny=y+dir.y*step/UNIT;
+                if(wall_between(info().M(),x,y,nx,ny)) { d.st=D_GROUND; continue; }
+                x=nx; y=ny; d.left-=step; ++d.age;
+                if(d.left<=0) { d.st=D_BACK; d.age=0; }
+            } else if(d.st==D_BACK || d.st==D_CALL) {
+                if(d.st==D_BACK && d.age<info().cfg.dart_hang) { ++d.age; continue; }
+                Vec owner=predict(o,k,info().cfg.delay+t+1);
+                Vec dir=unit(owner.x-x,owner.y-y);
+                x+=dir.x*step/UNIT; y+=dir.y*step/UNIT; ++d.age;
+                if(length(owner.x-x,owner.y-y)<=info().cfg.catch_r) break;
+            } else break;
+        }
+    }
+
+    static i64 segment_distance(i64 ax,i64 ay,i64 bx,i64 by) {
+        // Distance from origin to segment A-B, with integer arithmetic.
+        i64 dx=bx-ax,dy=by-ay;
+        i64 den=dx*dx+dy*dy;
+        if(den<=0) return length(ax,ay);
+        i64 num=-(ax*dx+ay*dy);
+        if(num<=0) return length(ax,ay);
+        if(num>=den) return length(bx,by);
+        i64 px=ax+dx*num/den, py=ay+dy*num/den;
+        return length(px,py);
+    }
+
+    Path simulate_move(const Obs& o,Vec dir) const {
+        const Config& c=info().cfg;
+        const Player& me=o.me();
+        Path p;
+        i64 x=me.x,y=me.y,vx=me.vx,vy=me.vy;
+        p.x[0]=x;p.y[0]=y;p.vx[0]=vx;p.vy[0]=vy;p.valid[0]=true;
+        Vec desired=unit(dir.x,dir.y);
+        for(int t=1;t<=H;++t) {
+            i64 tx=desired.x*c.run_v/UNIT,ty=desired.y*c.run_v/UNIT;
+            i64 ax=tx-vx,ay=ty-vy;
+            cap_len(ax,ay,c.acc);
+            vx+=ax;vy+=ay;
+            move_body(info().M(),c.body_r,x,y,vx,vy);
+            p.x[t]=x;p.y[t]=y;p.vx[t]=vx;p.vy[t]=vy;p.valid[t]=true;
+        }
+        return p;
+    }
+
+    double evaluate_path(const Obs& o,const Path& p,
+                         const DartPath darts[MAXP]) const {
+        const Config& c=info().cfg;
+        const Player& me=o.me();
+        double score=0;
+        for(int t=1;t<=H;++t) {
+            i64 x=p.x[t],y=p.y[t];
+            if(!standable(info(),x,y,o.t+t)) score-=1800.0;
+            int cx=cell_index(x),cy=cell_index(y);
+            i64 fall=cell_fall_step(info(),cx,cy);
+            if(fall>=o.t+t && fall<=o.t+t+4)
+                score-=220.0/(1.0+double(fall-(o.t+t)));
+
+            double nearestEnemy=1e9;
+            int nearby=0;
+            for(int k=0;k<o.n;++k) {
+                if(k==o.seat || is_mate(info(),k) || !o.p[k].alive || !o.p[k].vis) continue;
+                Vec ep=predict(o,k,c.delay+t);
+                i64 dd=length(ep.x-x,ep.y-y);
+                nearestEnemy=std::min(nearestEnemy,double(dd));
+                if(dd<6500) ++nearby;
+                // Avoid blindly closing on a ready opponent; approach when they are disarmed.
+                bool armed=o.d[k].st==D_HAND;
+                if(dd<2600) score-=double(2600-dd)*(armed?0.020:0.010);
+                else if(dd<5200) score+=armed?0.015:0.075;
+                else if(dd<9000) score+=0.012;
+            }
+            if(nearby>=2 && nearestEnemy<6500) score-=18.0*(nearby-1);
+
+            for(int k=0;k<o.n;++k) if(k!=o.seat && darts[k].valid[t] && darts[k].valid[t-1]) {
+                i64 r0x=darts[k].x[t-1]-p.x[t-1];
+                i64 r0y=darts[k].y[t-1]-p.y[t-1];
+                i64 r1x=darts[k].x[t]-p.x[t];
+                i64 r1y=darts[k].y[t]-p.y[t];
+                i64 miss=segment_distance(r0x,r0y,r1x,r1y);
+                i64 safe=c.body_r+c.dart_r+120;
+                if(miss<safe) score-=1200.0+double(safe-miss)*1.1;
+                else if(miss<safe+850) score-=double(safe+850-miss)*0.20;
+            }
+
+            // Keep options open; avoid walls and edge traps without camping the center.
+            i64 edge=imin(imin(x,info().M().width()-x),
+                          imin(y,info().M().height()-y));
+            if(edge<700) score-=double(700-edge)*0.045;
+            score-=0.010*length(p.vx[t],p.vy[t]);
+        }
+        // Reward useful progress, not movement for its own sake.
+        if(o.n<=4) {
+            double before=1e9,after=1e9;
+            for(int k=0;k<o.n;++k) if(k!=o.seat && !is_mate(info(),k) && o.p[k].alive && o.p[k].vis) {
+                Vec ep=predict(o,k,c.delay+4);
+                before=std::min(before,double(length(ep.x-me.x,ep.y-me.y)));
+                after=std::min(after,double(length(ep.x-p.x[H],ep.y-p.y[H])));
+            }
+            if(before<1e8) score+=(before-after)*0.012;
+        }
+        // Mild inertia preference reduces oscillation between symmetric choices.
+        score-=0.002*length(p.x[H]-me.x,p.y[H]-me.y);
+        return score;
+    }
+
+    int choose_target(const Obs& o,i64& nearest) const {
+        int best=-1; nearest=1LL<<60;
+        for(int k=0;k<o.n;++k) {
+            if(k==o.seat || is_mate(info(),k) || !o.p[k].alive || !o.p[k].vis) continue;
+            Vec ep=predict(o,k,info().cfg.delay+3);
+            i64 d=length(ep.x-o.me().x,ep.y-o.me().y);
+            // Slightly favor opponents who are unarmed or already committed.
+            double factor=o.d[k].st==D_HAND?1.0:0.78;
+            i64 adjusted=i64(double(d)*factor);
+            if(best<0 || adjusted<nearest) { best=k;nearest=adjusted; }
+        }
+        if(best>=0) {
+            Vec ep=predict(o,best,info().cfg.delay+3);
+            nearest=length(ep.x-o.me().x,ep.y-o.me().y);
+        }
+        return best;
+    }
+
+    Action decide(const Obs& o) {
+        Action out;
+        const GameInfo& gi=info();
+        const Config& c=gi.cfg;
+        const Player& me=o.me();
+        const Dart& mine=o.my_dart();
+        if(!me.alive) return out;
+
+        update_tracks(o);
+        DartPath darts[MAXP];
+        for(int k=0;k<o.n;++k) build_dart_path(o,k,darts[k]);
+
+        i64 nearest=0;
+        int target=choose_target(o,nearest);
+        std::vector<Vec> dirs;
+        dirs.reserve(32);
+        dirs.push_back({0,0});
+        for(int i=0;i<24;++i) {
+            i64 a=i*1500;
+            const TrigTable& tab=trig_table();
+            i64 s=0,co=0;
+            i64 q=norm_angle(a);
+            if(q<=9000) { s=tab.s[q];co=tab.s[9000-q]; }
+            else if(q<=18000) { s=tab.s[18000-q];co=-tab.s[q-9000]; }
+            else if(q<=27000) { s=-tab.s[q-18000];co=-tab.s[27000-q]; }
+            else { s=-tab.s[36000-q];co=tab.s[q-27000]; }
+            dirs.push_back({rdiv(co*UNIT,1000000),rdiv(s*UNIT,1000000)});
+        }
+        if(target>=0) {
+            Vec ep=predict(o,target,c.delay+3);
+            Vec toward=unit(ep.x-me.x,ep.y-me.y);
+            dirs.push_back(toward);
+            dirs.push_back({-toward.y,toward.x});
+            dirs.push_back({toward.y,-toward.x});
+        }
+        if(mine.st==D_GROUND || mine.st==D_RISE)
+            dirs.push_back(unit(mine.x-me.x,mine.y-me.y));
+        dirs.push_back(unit(gi.M().width()/2-me.x,gi.M().height()/2-me.y));
+
+        double bestValue=-1e100;
+        Vec chosen{};
+        for(const Vec& d:dirs) {
+            Path p=simulate_move(o,d);
+            double value=evaluate_path(o,p,darts);
+            if(value>bestValue) { bestValue=value;chosen=d; }
+        }
+        out.mx=chosen.x;out.my=chosen.y;
+
+        // Recover a grounded weapon only when its approach is not substantially worse.
+        if((mine.st==D_GROUND || mine.st==D_RISE) && me.st==S_FREE) {
+            Vec to=unit(mine.x-me.x,mine.y-me.y);
+            Path rp=simulate_move(o,to);
+            double rv=evaluate_path(o,rp,darts);
+            if(rv>=bestValue-55.0) {
+                i64 wx=0,wy=0;
+                if(path_next(gi,me.x,me.y,mine.x,mine.y,o.t,wx,wy)) {
+                    out.mx=wx-me.x;out.my=wy-me.y;
+                } else { out.mx=to.x;out.my=to.y; }
+                return out;
+            }
+            if(c.recall && me.st==S_FREE && length(mine.x-me.x,mine.y-me.y)>2200) {
+                out.mx=out.my=0;out.act=A_RECALL;return out;
+            }
+        }
+
+        // Multi-hypothesis throw: aim at the weighted future center and require
+        // enough of the plausible movement models to intersect the hit corridor.
+        if(me.st==S_FREE && mine.st==D_HAND && target>=0 && nearest<c.range) {
+            i64 rx=me.x,ry=me.y,rvx=me.vx,rvy=me.vy;
+            Vec md=unit(out.mx,out.my);
+            for(i64 z=0;z<c.throw_pre;++z) {
+                i64 tx=md.x*c.run_v*c.throw_move/(UNIT*100);
+                i64 ty=md.y*c.run_v*c.throw_move/(UNIT*100);
+                i64 ax=tx-rvx,ay=ty-rvy;
+                cap_len(ax,ay,c.acc);
+                rvx+=ax;rvy+=ay;
+                move_body(gi.M(),c.body_r,rx,ry,rvx,rvy);
+            }
+            Vec nowTarget=predict(o,target,c.delay+c.throw_pre);
+            i64 d0=length(nowTarget.x-rx,nowTarget.y-ry);
+            if(d0<c.range && !wall_between(gi.M(),rx,ry,nowTarget.x,nowTarget.y)) {
+                i64 flight=iclamp(rdiv(d0,imax(1,(c.dart_v+c.dart_vmin)/2)),2,18);
+                i64 lead=c.delay+c.throw_pre+flight;
+                Vec aim=predict(o,target,lead);
+                i64 hits=0;
+                const i64 tol=c.body_r+c.dart_r+220;
+                for(int m=0;m<MODES;++m) {
+                    Vec ep=mode_position(o.p[target],target,m,lead,o.me());
+                    if(length(ep.x-aim.x,ep.y-aim.y)<tol*2) hits+=i64(tracks[target].w[m]*1000);
+                }
+                if(hits>=360 || !tracks[target].valid) {
+                    out.act=A_THROW;
+                    out.ax=aim.x-rx;out.ay=aim.y-ry;
+                    return out;
+                }
+            }
+        }
+
+        // Close-range action selection uses predicted, not stale, opponent position.
+        if(me.st==S_FREE && target>=0) {
+            Vec ep=predict(o,target,c.delay+c.slash_pre);
+            i64 dd=length(ep.x-me.x,ep.y-me.y);
+            if(mine.st==D_HAND && dd<c.slash_reach-120 &&
+               !wall_between(gi.M(),me.x,me.y,ep.x,ep.y)) {
+                out.act=A_MELEE;out.ax=ep.x-me.x;out.ay=ep.y-me.y;return out;
+            }
+            if(mine.st!=D_HAND) {
+                ep=predict(o,target,c.delay+c.kick_pre);
+                dd=length(ep.x-me.x,ep.y-me.y);
+                if(dd<c.kick_reach-120 &&
+                   !wall_between(gi.M(),me.x,me.y,ep.x,ep.y)) {
+                    out.act=A_MELEE;out.ax=ep.x-me.x;out.ay=ep.y-me.y;return out;
+                }
+            }
+        }
+
+        // Dash only when the evaluated route is dangerous and cooldown permits.
+        if(me.st==S_FREE && me.cd==0 && bestValue<-180.0) {
+            out.act=A_DASH;out.ax=chosen.x;out.ay=chosen.y;
+        }
+        return out;
+    }
+};
+
+DART_MAIN(Bot)
