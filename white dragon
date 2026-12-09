@@ -1,0 +1,208 @@
+#include "dart.hpp"
+using namespace dart;
+
+struct Bot {
+    static constexpr i64 UNIT_LEN = 1000;
+    static constexpr i64 THROW_RANGE = 7200;
+
+    // 计算预测位置
+    void predict(const Player& p, i64 lead, i64& x, i64& y) {
+        x = p.x + p.vx * lead;
+        y = p.y + p.vy * lead;
+    }
+
+    // 将移动目标转换为导航方向
+    void go_to(const GameInfo& gi, const Obs& o,
+               Action& a, i64 gx, i64 gy) {
+        i64 wx = gx, wy = gy;
+        if (path_next(gi, o.me().x, o.me().y,
+                      gx, gy, o.t, wx, wy)) {
+            a.mx = wx - o.me().x;
+            a.my = wy - o.me().y;
+        } else {
+            a.mx = gx - o.me().x;
+            a.my = gy - o.me().y;
+        }
+    }
+
+    Action decide(const Obs& o) {
+        const GameInfo& gi = info();
+        const Player& me = o.me();
+        const Dart& md = o.my_dart();
+
+        Action a;
+        if (!me.alive) return a;
+
+        // 1. 寻找最近的可见敌人
+        int target = -1;
+        i64 best = 0;
+
+        for (int i = 1; i < o.n; ++i) {
+            int k = (o.seat + i) % o.n;
+
+            if (is_mate(gi, k) ||
+                !o.p[k].alive || !o.p[k].vis)
+                continue;
+
+            i64 d = ilen(o.p[k].x - me.x,
+                         o.p[k].y - me.y);
+
+            if (target < 0 || d < best) {
+                target = k;
+                best = d;
+            }
+        }
+
+        // 2. 飞镖威胁检测
+        i64 danger_x = 0, danger_y = 0;
+        i64 danger_dist = 100000000;
+        bool danger = false;
+
+        for (int k = 0; k < o.n; ++k) {
+            if (k == o.seat || is_mate(gi, k))
+                continue;
+
+            const Dart& d = o.d[k];
+
+            if (!dart_flying(d.st))
+                continue;
+
+            // 对手的飞镖也有四步观察延迟
+            i64 px = d.x + d.vx * 4;
+            i64 py = d.y + d.vy * 4;
+
+            i64 rx = me.x - px;
+            i64 ry = me.y - py;
+            i64 dist = ilen(rx, ry);
+
+            // 飞镖必须正在朝自己接近
+            i64 dot = rx * d.vx + ry * d.vy;
+
+            if (dot > 0 && dist < 2400 &&
+                dist < danger_dist) {
+                danger = true;
+                danger_dist = dist;
+                danger_x = rx;
+                danger_y = ry;
+            }
+        }
+
+        // 3. 紧急规避
+        if (danger && me.st == S_FREE) {
+            i64 ex, ey;
+            scale_to(danger_x, danger_y,
+                     UNIT_LEN, ex, ey);
+
+            a.mx = ex;
+            a.my = ey;
+
+            // 危险距离极近时使用冲刺
+            if (me.cd == 0 && danger_dist < 1700) {
+                a.act = A_DASH;
+                a.ax = ex;
+                a.ay = ey;
+                return a;
+            }
+
+            // 有镖时尝试迎向来镖挥砍格挡
+            if (md.st == D_HAND && danger_dist < 1450) {
+                a.act = A_MELEE;
+                a.ax = -ex;
+                a.ay = -ey;
+            }
+
+            return a;
+        }
+
+        // 4. 检查安全区
+        int cx = cell_index(me.x);
+        int cy = cell_index(me.y);
+
+        i64 fall = cell_fall_step(gi, cx, cy);
+
+        if (fall >= o.t && fall <= o.t + 20) {
+            i64 gx = gi.M().width() / 2;
+            i64 gy = gi.M().height() / 2;
+            go_to(gi, o, a, gx, gy);
+
+            if (me.st == S_FREE && me.cd == 0) {
+                i64 dx = gx - me.x;
+                i64 dy = gy - me.y;
+                if (fall <= o.t + 5) {
+                    a.act = A_DASH;
+                    a.ax = dx;
+                    a.ay = dy;
+                }
+            }
+            return a;
+        }
+
+        // 5. 飞镖落地：优先回收
+        if (md.st == D_GROUND) {
+            go_to(gi, o, a, md.x, md.y);
+            return a;
+        }
+
+        // 6. 没有可见目标：向场地中心移动
+        if (target < 0) {
+            i64 gx = gi.M().width() / 2;
+            i64 gy = gi.M().height() / 2;
+            go_to(gi, o, a, gx, gy);
+            return a;
+        }
+
+        const Player& enemy = o.p[target];
+
+        i64 dx = enemy.x - me.x;
+        i64 dy = enemy.y - me.y;
+        i64 dist = ilen(dx, dy);
+
+        // 7. 近战判定
+        if (me.st == S_FREE && dist <= 1500) {
+            a.act = A_MELEE;
+            a.ax = dx;
+            a.ay = dy;
+            return a;
+        }
+
+        // 8. 预测投掷
+        if (me.st == S_FREE &&
+            md.st == D_HAND &&
+            dist < THROW_RANGE &&
+            !wall_between(gi.M(), me.x, me.y,
+                          enemy.x, enemy.y)) {
+
+            i64 tx, ty;
+
+            // 四步观察延迟 + 预计飞行时间
+            predict(enemy, 9, tx, ty);
+
+            a.act = A_THROW;
+            a.ax = tx - me.x;
+            a.ay = ty - me.y;
+        }
+
+        // 9. 中距离走位
+        if (dist > 4300) {
+            // 太远：接近目标
+            go_to(gi, o, a, enemy.x, enemy.y);
+        }
+        else if (dist < 1900) {
+            // 太近：拉开距离
+            i64 rx, ry;
+            scale_to(-dx, -dy, UNIT_LEN, rx, ry);
+            a.mx = rx;
+            a.my = ry;
+        }
+        else {
+            // 中距离：环绕移动
+            int sign = (o.seat % 2 == 0) ? 1 : -1;
+            a.mx = -dy * sign;
+            a.my = dx * sign;
+        }
+
+        return a;
+    }
+};
+
+DART_MAIN(Bot)
