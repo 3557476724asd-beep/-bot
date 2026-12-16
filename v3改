@@ -1,0 +1,342 @@
+// 白龙·改 v3 —— 千问娘的复仇兵器（冲正数版）
+// 单文件 C++17；#include "dart.hpp" + DART_MAIN；只用标准库
+// v3: 抓活靶/踢算硬直/回程镖追踪预测/撞镖救局/格挡折扣/座位对称；CPU仍~2ms不烧
+#include "dart.hpp"
+using namespace dart;
+
+struct Bailong {
+    static const int H = 28, HCOV = 24;
+    i64 seen_x[MAXP], seen_y[MAXP], seen_t[MAXP];
+    bool inited = false;
+    const GameInfo* gi = nullptr; const Config* cf = nullptr;
+    int seat = 0, sym = 0; Game base;
+    long long work = 0, bud = 12000; i64 cpu0 = -1;
+    i64 flown_tab[64];
+
+    static i64 D(i64 x0,i64 y0,i64 x1,i64 y1){ return ilen(x1-x0,y1-y0); }
+    static i64 cosd(i64 a){ return Game::icos_face(a); }
+    static i64 sind(i64 a){ return Game::isin_face(a); }
+    i64 sa(i64 a){ if(sym&1)a=18000-a; if(sym&2)a=-a; return norm_angle(a); }
+    bool overbudget(){ return work>bud || (cpu0>=0 && thread_cpu_100ns()-cpu0>80000); }
+
+    void make_flown(){ Dart t; t.st=D_OUT; i64 acc=0; flown_tab[0]=0;
+        for(int k=1;k<64;k++){ t.age=k-1; acc=imin(cf->range,acc+dart_step_len(*cf,t)); flown_tab[k]=acc; } }
+    void init(const GameInfo& g){ gi=&g; cf=&g.cfg; for(int k=0;k<MAXP;k++)seen_t[k]=-1000; make_flown(); inited=true; }
+
+    struct Res{ int myd=-1, foed=-1, foes=-1; };
+    struct Plan{ Action first; i64 hx=0,hy=0; int hold=8; int dodge_at=-1; i64 dodge=0; bool blk=false; };
+    struct Opp{ int who=-1; int react=0; i64 ex=0,ey=0; int run=8; int atk=-1; bool blk=false;
+                const std::vector<i64>*tx=nullptr; const std::vector<i64>*ty=nullptr; };
+
+    Action my_act(const Plan& pl,int s){
+        Action a;
+        if(s==0) a=pl.first;
+        else if(pl.first.act==A_RECALL) a.act=A_RECALL;
+        if(s>0 && s<pl.hold && pl.first.act!=A_RECALL){ a.mx=pl.hx; a.my=pl.hy; }
+        if(pl.dodge_at>=0 && s>=pl.dodge_at){ a=Action(); if(!pl.blk){ a.mx=cosd(pl.dodge); a.my=sind(pl.dodge); } }
+        return a;
+    }
+
+    Res roll(const Plan& pl,const Opp& op,int Hh,Game* end){
+        Game g=base; Res r; Action acts[MAXP]; bool fired=false;
+        for(int s=0;s<Hh;s++){
+            for(int k=0;k<g.n;k++){
+                acts[k]=Action();
+                const Player& Q=g.p[k];
+                if(!Q.alive) continue;
+                if(k==seat){ acts[k]=my_act(pl,s); continue; }
+                if(k==op.who){
+                    if(s<op.react){ acts[k].mx=Q.vx; acts[k].my=Q.vy; }
+                    else if(s<op.react+op.run){ acts[k].mx=op.ex; acts[k].my=op.ey; }
+                    if(op.atk>=0 && s>=op.atk && !fired && Q.st==S_FREE && g.d[k].st==D_HAND){
+                        fired=true; i64 px=g.p[seat].x, py=g.p[seat].y;
+                        if(op.tx){ const i64 pre=cf->throw_pre-1;
+                            for(int kk=1;kk<40;kk++){ i64 at=imin((i64)op.tx->size()-1,(i64)(s+pre+kk));
+                                px=(*op.tx)[at]; py=(*op.ty)[at];
+                                if(ilen(px-Q.x,py-Q.y)<=flown_tab[kk]) break; } }
+                        else { px+=g.p[seat].vx*4; py+=g.p[seat].vy*4; }
+                        acts[k].act=A_THROW; acts[k].ax=px-Q.x; acts[k].ay=py-Q.y; acts[k].mx=acts[k].my=0;
+                    }
+                    if(op.blk && cf->block && Q.st==S_FREE && g.d[k].st==D_HAND){
+                        for(int j=0;j<g.n;j++){ if(j==k||!dart_flying(g.d[j].st)) continue;
+                            i64 nx=g.d[j].x, ny=g.d[j].y;
+                            if(g.d[j].st==D_OUT){ i64 L=dart_step_len(*cf,g.d[j]); nx+=g.d[j].vx*L/1000; ny+=g.d[j].vy*L/1000; }
+                            else { nx+=g.d[j].vx; ny+=g.d[j].vy; }
+                            i64 dd=D(nx,ny,Q.x,Q.y);
+                            if(dd<=cf->slash_reach-150 && dd>200){ acts[k]=Action(); acts[k].act=A_MELEE; acts[k].ax=nx-Q.x; acts[k].ay=ny-Q.y; break; } }
+                    }
+                    continue;
+                }
+                acts[k].mx=Q.vx; acts[k].my=Q.vy;
+            }
+            g.step(acts); work++;
+            if(!g.p[seat].alive && r.myd<0) r.myd=s;
+            if(op.who>=0 && !g.p[op.who].alive && g.p[op.who].killer==seat && r.foed<0) r.foed=s;
+            if(op.who>=0 && g.p[op.who].alive && g.p[op.who].st==S_STUN && r.foes<0) r.foes=s;
+            if(r.myd>=0 || g.over) break;
+        }
+        if(end)*end=g;
+        return r;
+    }
+
+    void traj(const Plan& pl,int len,std::vector<i64>& tx,std::vector<i64>& ty,int& free_at){
+        Game g=base; Action acts[MAXP];
+        tx.assign(1,g.p[seat].x); ty.assign(1,g.p[seat].y); free_at=-1;
+        for(int s=0;s<len;s++){
+            for(int k=0;k<g.n;k++) acts[k]=Action();
+            acts[seat]=my_act(pl,s);
+            g.step(acts); work++;
+            tx.push_back(g.p[seat].x); ty.push_back(g.p[seat].y);
+            if(free_at<0 && (g.p[seat].st==S_FREE||g.p[seat].st==S_RECALL)) free_at=s+1;
+            if(g.over) break;
+        }
+        if(free_at<0) free_at=len;
+    }
+
+    bool armed_soon(const Game& g,int k){
+        const Dart& d=g.d[k];
+        if(d.st==D_HAND||d.st==D_BACK||d.st==D_CALL||d.st==D_RISE) return true;
+        if(d.st==D_GROUND && D(d.x,d.y,g.p[k].x,g.p[k].y)<1500) return true;
+        return false;
+    }
+    // 敌镖未来 H 步会不会撞到我；回程/召回镖朝"主人预测位置"追踪（会拐弯）
+    int dart_threat(const Game& g,int k,i64 mx,i64 my,i64 px,i64 py,int Hh){
+        Dart d=g.d[k];
+        if(!dart_flying(d.st)) return -1;
+        const Player& ow=g.p[k];
+        i64 x=px,y=py;
+        for(int s=1;s<=Hh;s++){
+            i64 vx,vy;
+            if(d.st==D_OUT){ i64 L=dart_step_len(*cf,d); vx=d.vx*L/1000; vy=d.vy*L/1000;
+                d.left-=L; d.age++; if(d.left<=0){ d.st=D_BACK; d.age=0; d.vx=d.vy=0; } }
+            else {
+                i64 ox=ow.x+ow.vx*s, oy=ow.y+ow.vy*s;
+                i64 ddx=ox-d.x, ddy=oy-d.y, L=ilen(ddx,ddy);
+                i64 sp=ilen(d.vx,d.vy); if(sp<50) sp=cf->ret_v0; sp=imin(sp,cf->ret_v);
+                if(L>0){ vx=ddx*sp/L; vy=ddy*sp/L; } else { vx=vy=0; }
+                d.age++;
+            }
+            d.x+=vx; d.y+=vy; x+=mx; y+=my;
+            if(D(d.x,d.y,x,y)<cf->body_r+cf->dart_r+150) return s;
+        }
+        return -1;
+    }
+
+    int coverage(const Plan& pl,int who,bool stun_ok){
+        const Player& E=base.p[who];
+        int react=cf->delay+1;
+        if(E.st!=S_FREE&&E.st!=S_DEAD&&E.st!=S_RECALL) react=imax(react,(int)E.timer+1);
+        int hit=0,tot=0;
+        for(int i=-1;i<12;i++){
+            Opp op; op.who=who; op.react=react; op.run=HCOV+8;
+            if(i>=0){ i64 a=sa(i*3000); op.ex=cosd(a); op.ey=sind(a); }
+            Res r=roll(pl,op,HCOV,nullptr); tot++;
+            if((r.foed>=0||(stun_ok&&r.foes>=0))&&r.myd<0) hit++;
+        }
+        int c=hit*100/tot;
+        if(c>0 && pl.first.act==A_THROW && base.d[who].st==D_HAND && cf->block){
+            Opp bo; bo.who=who; bo.react=react; bo.run=0; bo.blk=true;
+            Res br=roll(pl,bo,HCOV,nullptr);
+            if(br.foed<0) c=c*60/100;
+        }
+        return c;
+    }
+    int counter_soft(const Plan& pl,int who){
+        if(who<0) return 0;
+        std::vector<i64> tx,ty; int free_at;
+        traj(pl,H+40,tx,ty,free_at);
+        const Player& E=base.p[who];
+        i64 la=iatan2(base.p[seat].y-E.y, base.p[seat].x-E.x);
+        int soft=0; const int ats[3]={0,4,8};
+        for(int ai=0;ai<3;ai++){
+            if(overbudget()) break;
+            int at=ats[ai], bestd=-1;
+            for(int dd=0;dd<3;dd++){
+                Plan q=pl; q.dodge_at=imax(free_at,at+1);
+                q.dodge = dd==0?la+9000 : dd==1?la-9000 : la;
+                Opp op; op.who=who; op.react=0; op.run=0; op.atk=at; op.tx=&tx; op.ty=&ty;
+                Res r=roll(q,op,H,nullptr);
+                int v=r.myd<0?H+1:r.myd; bestd=imax(bestd,v);
+                if(bestd>H) break;
+            }
+            if(bestd<=H) soft++;
+        }
+        return soft;
+    }
+
+    Action decide(const Obs& o){
+        if(!inited) init(info());
+        gi=&info(); cf=&gi->cfg; seat=o.seat;
+        sym=seat_sym((int)cf->mode, seat);
+        const Player& me=o.me(); Action out;
+        if(!me.alive) return out;
+        const Dart& md=o.my_dart();
+        work=0; cpu0=thread_cpu_100ns();
+        const i64 cx=gi->M().width()/2, cy=gi->M().height()/2;
+        const Map LM=live_map(*cf,gi->M(),o.t);
+        for(int k=0;k<o.n;k++) if(o.p[k].vis){ seen_x[k]=o.p[k].x; seen_y[k]=o.p[k].y; seen_t[k]=o.t; }
+
+        base=Game(*gi,o);
+        const int N=(int)cf->delay;
+        for(int k=0;k<o.n;k++){
+            if(k==seat||!base.p[k].alive) continue;
+            if(base.p[k].unknown){
+                if(seen_t[k]>-1000 && o.t-seen_t[k]<60){
+                    base.p[k].unknown=0; base.p[k].x=base.p[k].px=seen_x[k];
+                    base.p[k].y=base.p[k].py=seen_y[k]; base.p[k].vx=base.p[k].vy=0; base.p[k].st=S_FREE;
+                } else continue;
+            }
+            base.p[k].x+=base.p[k].vx*N; base.p[k].y+=base.p[k].vy*N;
+            base.p[k].px=base.p[k].x; base.p[k].py=base.p[k].y;
+            Dart& d=base.d[k];
+            for(int s=0;s<N;s++){
+                if(d.st==D_OUT){ i64 L=imin(dart_step_len(*cf,d),d.left);
+                    d.x+=d.vx*L/1000; d.y+=d.vy*L/1000; d.left-=L; d.age++;
+                    if(d.left<=0){ d.st=D_BACK; d.age=0; d.vx=d.vy=0; } }
+                else if(d.st==D_BACK||d.st==D_CALL){ d.x+=d.vx; d.y+=d.vy; d.age++; }
+            }
+        }
+
+        if(me.st==S_RECALL){
+            bool danger=false;
+            for(int k=0;k<o.n;k++){
+                if(k==seat||!base.p[k].alive) continue;
+                if(dart_threat(base,k,0,0,me.x,me.y,12)>=0) danger=true;
+                if(armed_soon(base,k)&&D(base.p[k].x,base.p[k].y,me.x,me.y)<cf->range+1500) danger=true;
+            }
+            if(!danger) return out;
+        }
+
+        int tgt=-1; i64 bd=1LL<<60;
+        for(int k=0;k<o.n;k++){
+            if(k==seat||is_mate(*gi,k)||!base.p[k].alive||base.p[k].unknown) continue;
+            i64 dd=D(base.p[k].x,base.p[k].y,me.x,me.y);
+            if(dd<bd){ bd=dd; tgt=k; }
+        }
+        i64 ex=cx,ey=cy,evx=0,evy=0; bool ehave=false,ecommit=false;
+        if(tgt>=0){ ex=base.p[tgt].x; ey=base.p[tgt].y; evx=base.p[tgt].vx; evy=base.p[tgt].vy;
+            ehave=base.d[tgt].st==D_HAND; ecommit=base.p[tgt].st!=S_FREE&&base.p[tgt].st!=S_DEAD; }
+        const bool ihave=md.st==D_HAND;
+        const bool free=me.st==S_FREE;
+        const bool dashm=cf->dash_slash&&me.st==S_DASH&&me.timer>cf->dash_post&&me.timer<=cf->dash_t+cf->dash_post;
+
+        i64 gx=cx,gy=cy;
+        i64 mfall=cell_fall_step(*gi,cell_index(me.x),cell_index(me.y));
+        bool hurry=mfall>=0&&mfall-o.t<50;
+        if(hurry){
+            i64 bv=-1;
+            for(int y=0;y<gi->M().ny;y++)for(int x=0;x<gi->M().nx;x++){
+                if(!standable(*gi,cell_center(x),cell_center(y),o.t)) continue;
+                i64 f=cell_fall_step(*gi,x,y); i64 left=f<0?100000:f-o.t;
+                if(left<60) continue;
+                i64 v=imin(left,400)*100-D(cell_center(x),cell_center(y),me.x,me.y)/10;
+                if(v>bv){ bv=v; gx=cell_center(x); gy=cell_center(y); }
+            }
+        } else if(md.st==D_GROUND&&standable(*gi,md.x,md.y,o.t+10)&&D(md.x,md.y,me.x,me.y)<4500){ gx=md.x; gy=md.y; }
+        else if(tgt>=0){
+            if(ihave){ if(!ehave||ecommit||bd>5000){ gx=ex; gy=ey; }
+                else { i64 a=iatan2(me.y-ey,me.x-ex);
+                    i64 x1=ex+cosd(a+3000)*3600/1000,y1=ey+sind(a+3000)*3600/1000;
+                    i64 x2=ex+cosd(a-3000)*3600/1000,y2=ey+sind(a-3000)*3600/1000;
+                    bool s1=standable(*gi,x1,y1,o.t+20),s2=standable(*gi,x2,y2,o.t+20);
+                    if(s1!=s2?s1:D(x1,y1,cx,cy)<=D(x2,y2,cx,cy)){gx=x1;gy=y1;}else{gx=x2;gy=y2;} } }
+            else { gx=me.x+(me.x-ex)+(cx-me.x)/2; gy=me.y+(me.y-ey)+(cy-me.y)/2; }
+        } else if(md.st==D_GROUND){ gx=md.x; gy=md.y; }
+        i64 dx=0,dy=0; { i64 wx,wy; if(path_next(*gi,me.x,me.y,gx,gy,o.t,wx,wy)){dx=wx-me.x;dy=wy-me.y;}else{dx=gx-me.x;dy=gy-me.y;} }
+
+        if(free&&ihave&&cf->block){
+            for(int k=0;k<o.n;k++){
+                if(k==seat||!dart_flying(base.d[k].st)) continue;
+                i64 px=base.d[k].x,py=base.d[k].y;
+                if(base.d[k].st==D_OUT){ i64 L=dart_step_len(*cf,base.d[k]); px+=base.d[k].vx*L/1000; py+=base.d[k].vy*L/1000; }
+                else { px+=base.d[k].vx; py+=base.d[k].vy; }
+                i64 dd=D(px,py,me.x,me.y);
+                if(dd<=cf->slash_reach-100&&dd>150&&!wall_between(LM,me.x,me.y,px,py)){
+                    Plan pl; pl.first.act=A_MELEE; pl.first.ax=px-me.x; pl.first.ay=py-me.y; pl.hold=0;
+                    Res r=roll(pl,Opp(),H,nullptr);
+                    if(r.myd<0){ out=pl.first; out.msg=0; return out; }
+                }
+            }
+        }
+
+        std::vector<Plan> cs;
+        auto addmove=[&](i64 mx,i64 my){ Plan p; p.first.mx=mx; p.first.my=my; p.hx=mx; p.hy=my; p.hold=8; cs.push_back(p); };
+        addmove(dx,dy);
+        for(int i=0;i<8;i++){ i64 a=sa(i*4500); addmove(cosd(a),sind(a)); }
+        addmove(0,0);
+        if(free||dashm){
+            if(tgt>=0){ i64 reach=ihave?cf->slash_reach:cf->kick_reach;
+                if(bd<reach+250){ Plan p; p.first.act=A_MELEE; i64 pre=ihave?cf->slash_pre-1:cf->kick_pre-1;
+                    p.first.ax=ex+evx*pre-me.x; p.first.ay=ey+evy*pre-me.y; p.hold=0; cs.push_back(p); } }
+            if(free&&ihave&&tgt>=0&&bd<cf->range+1200&&!wall_between(LM,me.x,me.y,ex,ey)){
+                i64 lx=ex,ly=ey,fl=0;
+                for(int k=1;k<=26;k++){ Dart t; t.st=D_OUT; t.age=k-1; fl=imin(cf->range,fl+dart_step_len(*cf,t));
+                    i64 ts=cf->throw_pre-1+k; i64 px=ex+evx*ts,py=ey+evy*ts;
+                    if(D(px,py,me.x,me.y)<=fl){ lx=px; ly=py; break; } }
+                i64 ba=iatan2(ly-me.y,lx-me.x);
+                const i64 off[3]={0,500,-500};
+                for(int i=0;i<3;i++){ Plan p; p.first.act=A_THROW; p.first.ax=cosd(ba+off[i]); p.first.ay=sind(ba+off[i]); p.hold=0; cs.push_back(p); }
+            }
+            // 撞镖救局：躲不开就朝飞来的镖扔，撞落它
+            if(free&&ihave&&cf->clash){
+                for(int k=0;k<o.n;k++){
+                    if(k==seat||!dart_flying(base.d[k].st)) continue;
+                    if(dart_threat(base,k,0,0,me.x,me.y,10)<0) continue;
+                    i64 px=base.d[k].x,py=base.d[k].y;
+                    if(base.d[k].st==D_OUT){ i64 L=dart_step_len(*cf,base.d[k]); px+=base.d[k].vx*L*2/1000; py+=base.d[k].vy*L*2/1000; }
+                    else { px+=base.d[k].vx*2; py+=base.d[k].vy*2; }
+                    Plan p; p.first.act=A_THROW; p.first.ax=px-me.x; p.first.ay=py-me.y; p.hold=0; cs.push_back(p);
+                }
+            }
+            if(free&&me.cd==0){ for(int i=0;i<8;i++){ i64 a=sa(i*4500); i64 ux,uy;
+                    scale_to(cosd(a),sind(a),cf->dash_v*cf->dash_t,ux,uy);
+                    if(!standable(*gi,me.x+ux,me.y+uy,o.t+cf->dash_pre+cf->dash_t+2)) continue;
+                    Plan p; p.first.act=A_DASH; p.first.ax=cosd(a); p.first.ay=sind(a); p.first.mx=p.first.ax; p.first.my=p.first.ay; p.hold=0; cs.push_back(p); } }
+            if(free&&cf->recall&&md.st==D_GROUND&&D(md.x,md.y,me.x,me.y)>2500){
+                bool danger=false;
+                for(int k=0;k<o.n;k++){
+                    if(k==seat||is_mate(*gi,k)||!base.p[k].alive) continue;
+                    if(armed_soon(base,k)&&D(base.p[k].x,base.p[k].y,me.x,me.y)<cf->range+2000) danger=true;
+                    if(dart_threat(base,k,0,0,me.x,me.y,cf->recall_pre+4)>=0) danger=true;
+                }
+                if(!danger){ Plan p; p.first.act=A_RECALL; p.hold=0; cs.push_back(p); }
+            }
+        }
+
+        i64 best=-(1LL<<60); Action pick; pick.mx=dx; pick.my=dy;
+        for(size_t i=0;i<cs.size();i++){
+            if(overbudget()) break;
+            const Plan& pl=cs[i];
+            Game g; Res r=roll(pl,Opp(),H,&g);
+            i64 sc = r.myd>=0 ? -100000+r.myd*600 : 20000;
+            sc += r.foed*60000 + r.foes*6000;
+            const bool isatk = pl.first.act==A_THROW||pl.first.act==A_MELEE;
+            if(isatk&&tgt>=0){
+                int need;
+                if(pl.first.act==A_THROW) need = ecommit?25:35;      // 抓活靶
+                else need = ecommit?30:(ihave?40:30);                  // 踢中硬直也算
+                int cov=coverage(pl,tgt,(!ihave));                     // 空手踢 stun_ok
+                if(cov<need) continue;
+                sc+=cov*300;
+            }
+            if(pl.first.act==0&&tgt>=0&&(ehave||armed_soon(base,tgt))){
+                sc -= counter_soft(pl,tgt)*4000;
+            }
+            const Player& M=g.p[seat]; const Dart& MD=g.d[seat];
+            if(MD.st==D_HAND) sc+=500; else if(MD.st==D_BACK||MD.st==D_CALL) sc+=200;
+            if(!standable(*gi,M.x,M.y,g.t)) sc-=60000;
+            i64 f=cell_fall_step(*gi,cell_index(M.x),cell_index(M.y));
+            if(f>=0&&f-g.t<30) sc-=(30-(f-g.t))*300;
+            for(int k=0;k<g.n;k++){ if(k==seat) continue;
+                if(dart_flying(g.d[k].st)&&D(g.d[k].x,g.d[k].y,M.x,M.y)<1000) sc-=2500;
+                if(is_mate(*gi,k)&&!g.p[k].alive) sc-=80000; }
+            if(tgt>=0){ i64 dd=D(M.x,M.y,ex,ey); if(ihave) sc-=iabs(dd-3800)/2; else sc+=imin(dd,6000); }
+            i64 L1=ilen(pl.first.mx,pl.first.my), L2=ilen(dx,dy);
+            if(L1&&L2) sc+=(pl.first.mx*dx+pl.first.my*dy)*2/L1/L2;
+            if(pl.first.act==A_DASH) sc-=2500;
+            if(sc>best){ best=sc; pick=pl.first; }
+        }
+        out=pick; out.msg=0; return out;
+    }
+};
+DART_MAIN(Bailong)
